@@ -1,0 +1,48 @@
+# Maintainer: postEntropy <garciagerytch@icloud.com>
+
+pkgname=agent-runtime-git
+pkgver=0.1.0.r0.g1c451fa
+pkgrel=1
+pkgdesc="Model-agnostic OS-level runtime daemon for AI agents on Linux"
+arch=('x86_64')
+url="https://github.com/postEntropy/agent-runtime"
+license=('MIT')
+makedepends=('rust' 'cargo' 'git')
+provides=('agent-runtime')
+conflicts=('agent-runtime')
+source=("git+https://github.com/postEntropy/agent-runtime.git")
+sha256sums=('SKIP')
+
+pkgver() {
+    cd "$srcdir/agent-runtime"
+    local ver
+    ver="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+    printf "%s.r%s.g%s" \
+        "${ver:-0.1.0}" \
+        "$(git rev-list --count HEAD)" \
+        "$(git rev-parse --short=7 HEAD)"
+}
+
+prepare() {
+    cd "$srcdir/agent-runtime"
+    export RUSTUP_TOOLCHAIN=stable
+    cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+    cd "$srcdir/agent-runtime"
+    export RUSTUP_TOOLCHAIN=stable
+    export CARGO_TARGET_DIR=target
+    cargo build --release --locked --bin agent-runtime --bin agent-runtime-cli
+}
+
+package() {
+    cd "$srcdir/agent-runtime"
+    install -Dm755 "target/release/agent-runtime" "$pkgdir/usr/bin/agent-runtime"
+    install -Dm755 "target/release/agent-runtime-cli" "$pkgdir/usr/bin/agent-runtime-cli"
+    install -Dm644 "packaging/agent-runtime.service" "$pkgdir/usr/lib/systemd/user/agent-runtime.service"
+    install -Dm644 "README.md" "$pkgdir/usr/share/doc/$pkgname/README.md"
+    if [[ -f LICENSE ]]; then
+        install -Dm644 "LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+    fi
+}

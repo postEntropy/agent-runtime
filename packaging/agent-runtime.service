@@ -1,0 +1,30 @@
+[Unit]
+Description=Model-agnostic OS-level runtime daemon for AI agents on Linux
+Documentation=https://github.com/postEntropy/agent-runtime
+PartOf=graphical-session.target
+After=graphical-session.target dbus.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/agent-runtime %t/agent-runtime.sock
+Restart=on-failure
+RestartSec=2
+
+# Safe hardening defaults that preserve Unix socket creation under %t
+# ($XDG_RUNTIME_DIR, i.e. /run/user/%U) and D-Bus / AT-SPI session access.
+#
+# - NoNewPrivileges=yes: prevents the daemon from gaining privileges via execve.
+# - PrivateTmp=yes: isolates /tmp while keeping %t ($XDG_RUNTIME_DIR) shared so
+#   Hyprland sockets and agent-runtime.sock remain reachable.
+# - ProtectSystem=strict: mounts /usr, /boot, /etc read-only; %t stays writable
+#   for agent-runtime.sock.
+# - ProtectHome=read-only: allows reading user config without letting the daemon
+#   mutate arbitrary files in $HOME. (If you later enable a persistent audit log
+#   under $XDG_STATE_HOME, add a drop-in with ReadWritePaths=%h/.local/state/agent-runtime.)
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+
+[Install]
+WantedBy=default.target
