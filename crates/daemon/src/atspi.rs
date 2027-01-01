@@ -251,6 +251,16 @@ pub struct AtspiClient {
     last_skipped_peers: Vec<String>,
 }
 
+/// Decode a D-Bus `org.a11y.atspi.Accessible.Name` variant strictly as a string.
+pub fn decode_name_property(val: OwnedValue) -> Result<String, String> {
+    String::try_from(val).map_err(|e| format!("invalid Name property type: {e}"))
+}
+
+/// Decode a D-Bus `org.a11y.atspi.Accessible.ChildCount` variant strictly as an `i32`.
+pub fn decode_child_count_property(val: OwnedValue) -> Result<i32, String> {
+    i32::try_from(val).map_err(|e| format!("invalid ChildCount property type: {e}"))
+}
+
 impl AtspiClient {
     /// Connects to the session D-Bus, queries `org.a11y.Bus.GetAddress` and
     /// `org.a11y.Status.IsEnabled`, inspects `NO_AT_BRIDGE`, and establishes a
@@ -421,7 +431,28 @@ impl AtspiClient {
     /// Queries desktop root children from `org.a11y.atspi.Registry` and fetches
     /// `Name`, `GetRoleName`, and `ChildCount` for each peer guarded by the
     /// per-peer circuit breaker and bounded per-call timeout.
+    ///
+    /// Refuses to query when the bus is `Disabled` or `Unavailable`.
     pub fn list_desktop_apps(&mut self) -> Result<Vec<AtspiApp>, String> {
+        self.list_desktop_apps_inner(false)
+    }
+
+    /// Like `list_desktop_apps`, but permits querying a live bus connection even
+    /// when `initial_state` is `Disabled` (for example in the `bench-atspi` CLI
+    /// diagnostic benchmark).
+    pub fn list_desktop_apps_unchecked(&mut self) -> Result<Vec<AtspiApp>, String> {
+        self.list_desktop_apps_inner(true)
+    }
+
+    fn list_desktop_apps_inner(&mut self, allow_disabled: bool) -> Result<Vec<AtspiApp>, String> {
+        self.last_skipped_peers.clear();
+
+        if !allow_disabled
+            && let AtspiBusState::Disabled { reason, .. } = &self.initial_state
+        {
+            return Err(format!("AT-SPI disabled: {reason}"));
+        }
+
         let conn = self.conn.as_ref().ok_or_else(|| match &self.state {
             AtspiBusState::Unavailable { reason } => format!("AT-SPI unavailable: {reason}"),
             AtspiBusState::Disabled { reason, .. } => format!("AT-SPI disabled: {reason}"),
@@ -448,7 +479,13 @@ impl AtspiClient {
         let children: Vec<(String, OwnedObjectPath)> = reply
             .body()
             .deserialize()
-            .map_err(|e| format!("registry GetChildren decode failed: {e}"))?;
+            .map_err(|e| {
+                let reason = format!("registry GetChildren decode failed: {e}");
+                self.state = AtspiBusState::Degraded {
+                    reason: reason.clone(),
+                };
+                reason
+            })?;
 
         let mut apps = Vec::with_capacity(children.len());
         let mut skipped = Vec::new();
@@ -461,35 +498,44 @@ impl AtspiClient {
             }
 
             let path_str = path.as_str().to_owned();
-            let result = (|| -> Result<AtspiApp, zbus::Error> {
-                let name_reply = conn.call_method(
-                    Some(bus_name.as_str()),
-                    path.as_str(),
-                    Some(DBUS_PROPS_IFACE),
-                    "Get",
-                    &(ATSPI_ACCESSIBLE_IFACE, "Name"),
-                )?;
-                let name_val: OwnedValue = name_reply.body().deserialize()?;
-                let name = String::try_from(name_val).unwrap_or_default();
+            let result = (|| -> Result<AtspiApp, String> {
+                let name_reply = conn
+                    .call_method(
+                        Some(bus_name.as_str()),
+                        path.as_str(),
+                        Some(DBUS_PROPS_IFACE),
+                        "Get",
+                        &(ATSPI_ACCESSIBLE_IFACE, "Name"),
+                    )
+                    .map_err(|e| e.to_string())?;
+                let name_val: OwnedValue =
+                    name_reply.body().deserialize().map_err(|e| e.to_string())?;
+                let name = decode_name_property(name_val)?;
 
-                let role_reply = conn.call_method(
-                    Some(bus_name.as_str()),
-                    path.as_str(),
-                    Some(ATSPI_ACCESSIBLE_IFACE),
-                    "GetRoleName",
-                    &(),
-                )?;
-                let role: String = role_reply.body().deserialize()?;
+                let role_reply = conn
+                    .call_method(
+                        Some(bus_name.as_str()),
+                        path.as_str(),
+                        Some(ATSPI_ACCESSIBLE_IFACE),
+                        "GetRoleName",
+                        &(),
+                    )
+                    .map_err(|e| e.to_string())?;
+                let role: String =
+                    role_reply.body().deserialize().map_err(|e| e.to_string())?;
 
-                let count_reply = conn.call_method(
-                    Some(bus_name.as_str()),
-                    path.as_str(),
-                    Some(DBUS_PROPS_IFACE),
-                    "Get",
-                    &(ATSPI_ACCESSIBLE_IFACE, "ChildCount"),
-                )?;
-                let count_val: OwnedValue = count_reply.body().deserialize()?;
-                let child_count = i32::try_from(count_val).unwrap_or(0);
+                let count_reply = conn
+                    .call_method(
+                        Some(bus_name.as_str()),
+                        path.as_str(),
+                        Some(DBUS_PROPS_IFACE),
+                        "Get",
+                        &(ATSPI_ACCESSIBLE_IFACE, "ChildCount"),
+                    )
+                    .map_err(|e| e.to_string())?;
+                let count_val: OwnedValue =
+                    count_reply.body().deserialize().map_err(|e| e.to_string())?;
+                let child_count = decode_child_count_property(count_val)?;
 
                 Ok(AtspiApp {
                     bus_name: bus_name.clone(),
@@ -657,5 +703,20 @@ mod tests {
     fn bus_state_reports_ready_when_enabled_and_address_present() {
         let state = classify_bus_state(false, Some("unix:path=/tmp/at-spi"), Some(true), None);
         assert_eq!(state, AtspiBusState::Ready);
+    }
+
+    #[test]
+    fn property_decoders_reject_malformed_types_instead_of_defaulting() {
+        let ok_name = OwnedValue::from(zbus::zvariant::Str::from("Firefox"));
+        assert_eq!(decode_name_property(ok_name).unwrap(), "Firefox");
+
+        let bad_name = OwnedValue::from(42i32);
+        assert!(decode_name_property(bad_name).is_err());
+
+        let ok_count = OwnedValue::from(7i32);
+        assert_eq!(decode_child_count_property(ok_count).unwrap(), 7);
+
+        let bad_count = OwnedValue::from(zbus::zvariant::Str::from("not-a-number"));
+        assert!(decode_child_count_property(bad_count).is_err());
     }
 }

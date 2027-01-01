@@ -2,7 +2,7 @@ use agent_runtime_daemon::hyprland::HyprlandStockClient;
 use agent_runtime_daemon::lease::LeaseRegistry;
 use agent_runtime_daemon::server::{
     bind_listener, current_effective_uid, read_peer_credentials, serve_with_shutdown,
-    verify_peer_uid, PeerCredentials, RuntimeState,
+    verify_peer_uid, PeerCredentials, RuntimeState, MAX_REQUEST_BYTES,
 };
 use agent_runtime_protocol::{
     Capability, RefusalCode, Request, RequestEnvelope, ResponseEnvelope, ResponseOutcome,
@@ -200,7 +200,7 @@ fn rejects_invalid_json_without_crashing() {
 }
 
 #[test]
-fn validate_action_returns_lease_not_found_and_rejects_duplicate_request_id() {
+fn validate_action_refusal_does_not_poison_replay_cache() {
     let instance_id = "test-inst-validate";
     let server = TestServer::start("validate", instance_id);
     let mut stream = server.connect();
@@ -231,8 +231,49 @@ fn validate_action_returns_lease_not_found_and_rejects_duplicate_request_id() {
     let second = send_request(&mut stream, &req);
     assert_eq!(second.request_id, "req-dup-1");
     match second.outcome {
-        ResponseOutcome::Err { code, .. } => assert_eq!(code, RefusalCode::DuplicateRequestId),
-        other => panic!("expected DuplicateRequestId, got {other:?}"),
+        ResponseOutcome::Err { code, .. } => assert_eq!(code, RefusalCode::LeaseNotFound),
+        other => panic!("expected LeaseNotFound (refusal must not poison cache), got {other:?}"),
+    }
+
+    server.stop().expect("clean shutdown");
+}
+
+#[test]
+fn rejects_oversized_request_line_and_preserves_partial_line_across_timeout() {
+    let server = TestServer::start("bounded-line", "test-inst");
+
+    // Client 1 sends a partial valid Status JSON request split across > ACCEPT_POLL_INTERVAL.
+    let mut s1 = server.connect();
+    let full = serde_json::to_string(&RequestEnvelope {
+        version: PROTOCOL_VERSION,
+        request_id: "partial-ok-1".to_owned(),
+        request: Request::Status,
+    })
+    .unwrap();
+    let split = full.len() / 2;
+    s1.write_all(&full.as_bytes()[..split]).expect("write first half");
+    s1.flush().expect("flush first half");
+    thread::sleep(Duration::from_millis(60));
+    s1.write_all(&full.as_bytes()[split..]).expect("write second half");
+    s1.write_all(b"\n").expect("write newline");
+    s1.flush().expect("flush second half");
+
+    let mut reader = BufReader::new(&mut s1);
+    let mut resp_line = String::new();
+    let n = reader.read_line(&mut resp_line).expect("read response");
+    assert!(n > 0);
+    let resp: ResponseEnvelope = serde_json::from_str(&resp_line).expect("parse response");
+    assert_eq!(resp.request_id, "partial-ok-1");
+    assert!(matches!(resp.outcome, ResponseOutcome::Ok { .. }));
+    drop(s1);
+
+    // Client 2 sends an oversized line exceeding MAX_REQUEST_BYTES.
+    let mut s2 = server.connect();
+    let oversized = "x".repeat(MAX_REQUEST_BYTES + 16);
+    let err_resp = send_raw_line(&mut s2, &oversized);
+    match err_resp.outcome {
+        ResponseOutcome::Err { code, .. } => assert_eq!(code, RefusalCode::InvalidRequest),
+        other => panic!("expected InvalidRequest for oversized line, got {other:?}"),
     }
 
     server.stop().expect("clean shutdown");
@@ -276,7 +317,7 @@ fn survives_abrupt_client_disconnect_and_serves_next_client() {
 }
 
 #[test]
-fn verify_peer_uid_rejects_mismatched_uid() {
+fn verify_peer_uid_rejects_mismatched_and_sentinel_credentials() {
     let creds = PeerCredentials {
         pid: 1234,
         uid: 1000,
@@ -286,6 +327,20 @@ fn verify_peer_uid_rejects_mismatched_uid() {
     assert!(err.contains("uid=1000"), "error should include peer uid: {err}");
     assert!(err.contains("pid=1234"), "error should include peer pid: {err}");
     assert!(err.contains("expected uid=1001"), "error should include expected uid: {err}");
+
+    let zero_pid = PeerCredentials {
+        pid: 0,
+        uid: 1000,
+        gid: 1000,
+    };
+    assert!(verify_peer_uid(zero_pid, 1000).is_err());
+
+    let max_uid = PeerCredentials {
+        pid: 1234,
+        uid: u32::MAX,
+        gid: 1000,
+    };
+    assert!(verify_peer_uid(max_uid, u32::MAX).is_err());
 }
 
 #[test]
