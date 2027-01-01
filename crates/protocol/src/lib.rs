@@ -1,19 +1,84 @@
 //! Versioned wire protocol, composite window identity, leases, and
 //! per-stage execution evidence types for `agent-runtime`.
 
-use serde::{Deserialize, Serialize};
+use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 
 pub const PROTOCOL_VERSION: u32 = 1;
+
+/// Serde helper that serializes `u64` identifiers as canonical decimal strings
+/// so JS/TS consumers never lose precision above `2^53 - 1`.
+///
+/// Deserialization accepts either a canonical decimal string (digits only) or
+/// a non-negative JSON integer for backward compatibility.
+pub mod u64_decimal {
+    use super::{de, Deserializer, Serializer};
+
+    pub fn serialize<S>(value: &u64, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&value.to_string())
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<u64, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct U64DecimalVisitor;
+
+        impl de::Visitor<'_> for U64DecimalVisitor {
+            type Value = u64;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a canonical decimal string or unsigned 64-bit integer")
+            }
+
+            fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(value)
+            }
+
+            fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                u64::try_from(value)
+                    .map_err(|_| E::custom(format!("negative integer {value} is not a valid u64")))
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(E::custom(format!(
+                        "invalid canonical decimal u64 string '{value}'"
+                    )));
+                }
+                value
+                    .parse::<u64>()
+                    .map_err(|e| E::custom(format!("invalid decimal u64 string '{value}': {e}")))
+            }
+        }
+
+        deserializer.deserialize_any(U64DecimalVisitor)
+    }
+}
 
 /// Composite window identity (ADR 0003).
 ///
 /// A bare `CWindowMetadata::m_stableID` resets on compositor restart and does
 /// not distinguish surface incarnations or unmap/remap cycles.
+///
+/// The 64-bit integer fields serialize as canonical decimal strings on the wire
+/// so JS/TS consumers do not truncate values above `2^53 - 1`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct WindowIdentity {
     pub compositor_instance_id: String,
+    #[serde(with = "u64_decimal")]
     pub window_id: u64,
+    #[serde(with = "u64_decimal")]
     pub surface_id: u64,
+    #[serde(with = "u64_decimal")]
     pub mapping_generation: u64,
 }
 
