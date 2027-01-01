@@ -1,5 +1,6 @@
 use agent_runtime_daemon::atspi::AtspiClient;
 use agent_runtime_daemon::hyprland::HyprlandStockClient;
+use agent_runtime_daemon::hyprland_agent::{BackendTier, HyprlandAgentClient};
 use agent_runtime_daemon::server::RuntimeState;
 use agent_runtime_protocol::{Request, RequestEnvelope, PROTOCOL_VERSION};
 use std::env;
@@ -32,6 +33,34 @@ fn main() {
             })
             .unwrap();
             println!("{}", serde_json::to_string_pretty(&state.handle_line(&req)).unwrap());
+        }
+        "agent-status" => {
+            let client = HyprlandAgentClient::from_env();
+            let socket_path = client.socket_path().map(|p| p.display().to_string());
+            let out = match client.ping() {
+                Ok(ping) => match client.status() {
+                    Ok(status) => serde_json::json!({
+                        "tier": BackendTier::Tier1Native,
+                        "socket_path": socket_path,
+                        "compositor_instance_id": ping.compositor_instance_id,
+                        "status": status,
+                    }),
+                    Err(err) => serde_json::json!({
+                        "tier": BackendTier::Tier1Native,
+                        "socket_path": socket_path,
+                        "compositor_instance_id": ping.compositor_instance_id,
+                        "status": serde_json::Value::Null,
+                        "error": err,
+                    }),
+                },
+                Err(reason) => serde_json::json!({
+                    "tier": BackendTier::Tier2Stock,
+                    "socket_path": socket_path,
+                    "status": serde_json::Value::Null,
+                    "reason": reason,
+                }),
+            };
+            println!("{}", serde_json::to_string_pretty(&out).unwrap());
         }
         "list-windows" => {
             let req = serde_json::to_string(&RequestEnvelope {
@@ -140,7 +169,7 @@ fn main() {
             println!("speedup: {speedup:.1}x");
         }
         other => {
-            eprintln!("unknown subcommand '{other}'. valid: status, list-windows, bench-ipc, bench-atspi");
+            eprintln!("unknown subcommand '{other}'. valid: status, agent-status, list-windows, bench-ipc, bench-atspi");
             std::process::exit(1);
         }
     }
