@@ -1,4 +1,5 @@
 use agent_runtime_daemon::hyprland::HyprlandStockClient;
+use agent_runtime_daemon::hyprland_agent::HyprlandAgentClient;
 use agent_runtime_daemon::lease::LeaseRegistry;
 use agent_runtime_daemon::server::{
     bind_listener, current_effective_uid, read_peer_credentials, serve_with_shutdown,
@@ -46,6 +47,7 @@ impl TestServer {
         let listener = bind_listener(&socket_path).expect("bind listener");
         let mut state = RuntimeState {
             hyprland: HyprlandStockClient::from_env(),
+            agent: HyprlandAgentClient::from_env(),
             leases: LeaseRegistry::new(instance_id),
         };
         let shutdown = Arc::new(AtomicBool::new(false));

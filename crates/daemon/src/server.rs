@@ -1,10 +1,13 @@
 //! Versioned NDJSON Unix-domain socket server for `agent-runtime`.
 
+use crate::atspi::{AtspiBusState, AtspiClient};
 use crate::hyprland::HyprlandStockClient;
+use crate::hyprland_agent::HyprlandAgentClient;
 use crate::lease::LeaseRegistry;
 use agent_runtime_protocol::{
-    BackendStatus, RefusalCode, Request, RequestEnvelope, ResponseEnvelope, ResponseOutcome,
-    ResponseResult, RevocationReason, PROTOCOL_VERSION,
+    AtspiAppSummary, BackendStatus, ExecutionEvidence, RefusalCode, Request, RequestEnvelope,
+    ResponseEnvelope, ResponseOutcome, ResponseResult, RevocationReason, StageRecord,
+    PROTOCOL_VERSION,
 };
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
@@ -184,16 +187,48 @@ impl Drop for SocketCleanupGuard {
     }
 }
 
+fn raw_input_evidence(delivered_events: u64) -> ExecutionEvidence {
+    let delivered = if delivered_events > 0 {
+        StageRecord::confirmed(format!("wayland_agent_seat:{delivered_events}"))
+    } else {
+        StageRecord::failed("wayland_agent_seat:0")
+    };
+    ExecutionEvidence {
+        accepted: StageRecord::confirmed("agent_runtime_server"),
+        dispatched: StageRecord::confirmed("hyprland_agent_sock"),
+        delivered,
+        processed: StageRecord::unsupported("raw_wayland_input"),
+        verified: StageRecord::unknown("awaiting_caller_predicate"),
+    }
+}
+
+fn classify_agent_error(err: &str) -> RefusalCode {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("session locked") {
+        RefusalCode::SessionLocked
+    } else if lower.contains("unsupported_xwayland") || lower.contains("xwayland") {
+        RefusalCode::InvalidRequest
+    } else {
+        RefusalCode::BackendUnavailable
+    }
+}
+
 pub struct RuntimeState {
     pub hyprland: HyprlandStockClient,
+    pub agent: HyprlandAgentClient,
     pub leases: LeaseRegistry,
 }
 
 impl RuntimeState {
     pub fn from_env() -> Self {
         let hyprland = HyprlandStockClient::from_env();
+        let agent = HyprlandAgentClient::from_env();
         let leases = LeaseRegistry::new(hyprland.compositor_instance_id());
-        Self { hyprland, leases }
+        Self {
+            hyprland,
+            agent,
+            leases,
+        }
     }
 
     pub fn handle_line(&mut self, line: &str) -> ResponseEnvelope {
@@ -312,6 +347,110 @@ impl RuntimeState {
                     evidence: Some(refusal.evidence),
                 },
             },
+            Request::Key {
+                window_id,
+                keycode,
+                pressed,
+            } => match self.agent.send_key(window_id, keycode, pressed) {
+                Ok(resp) => ResponseOutcome::Ok {
+                    result: ResponseResult::InputDelivered {
+                        delivered_events: resp.delivered_events,
+                        evidence: raw_input_evidence(resp.delivered_events),
+                    },
+                },
+                Err(e) => ResponseOutcome::Err {
+                    code: classify_agent_error(&e),
+                    evidence: Some(ExecutionEvidence::refused_before_dispatch(&e)),
+                    message: e,
+                },
+            },
+            Request::PointerMove { window_id, x, y } => {
+                match self.agent.send_pointer_move(window_id, x, y) {
+                    Ok(resp) => ResponseOutcome::Ok {
+                        result: ResponseResult::InputDelivered {
+                            delivered_events: resp.delivered_events,
+                            evidence: raw_input_evidence(resp.delivered_events),
+                        },
+                    },
+                    Err(e) => ResponseOutcome::Err {
+                        code: classify_agent_error(&e),
+                        evidence: Some(ExecutionEvidence::refused_before_dispatch(&e)),
+                        message: e,
+                    },
+                }
+            }
+            Request::PointerButton {
+                window_id,
+                button,
+                pressed,
+            } => match self.agent.send_pointer_button(window_id, button, pressed) {
+                Ok(resp) => ResponseOutcome::Ok {
+                    result: ResponseResult::InputDelivered {
+                        delivered_events: resp.delivered_events,
+                        evidence: raw_input_evidence(resp.delivered_events),
+                    },
+                },
+                Err(e) => ResponseOutcome::Err {
+                    code: classify_agent_error(&e),
+                    evidence: Some(ExecutionEvidence::refused_before_dispatch(&e)),
+                    message: e,
+                },
+            },
+            Request::ReleaseAgent => match self.agent.release_agent() {
+                Ok(resp) => ResponseOutcome::Ok {
+                    result: ResponseResult::AgentReleased {
+                        release_actions: resp.release_actions,
+                        delivered_events: resp.delivered_events,
+                    },
+                },
+                Err(e) => ResponseOutcome::Err {
+                    code: classify_agent_error(&e),
+                    message: e,
+                    evidence: None,
+                },
+            },
+            Request::AtspiListApps => {
+                let mut client = AtspiClient::connect();
+                let (status, reason, apps) = match client.initial_state().clone() {
+                    AtspiBusState::Disabled { reason, .. } => {
+                        ("disabled".to_owned(), Some(reason), Vec::new())
+                    }
+                    AtspiBusState::Unavailable { reason } => {
+                        ("unavailable".to_owned(), Some(reason), Vec::new())
+                    }
+                    AtspiBusState::Degraded { reason } => {
+                        ("degraded".to_owned(), Some(reason), Vec::new())
+                    }
+                    AtspiBusState::Ready => match client.list_desktop_apps() {
+                        Ok(list) => {
+                            let summaries = list
+                                .into_iter()
+                                .map(|app| AtspiAppSummary {
+                                    bus_name: app.bus_name,
+                                    path: app.path,
+                                    name: app.name,
+                                    role: app.role,
+                                    child_count: app.child_count,
+                                })
+                                .collect();
+                            match client.state() {
+                                AtspiBusState::Degraded { reason } => {
+                                    ("degraded".to_owned(), Some(reason.clone()), summaries)
+                                }
+                                _ => ("ready".to_owned(), None, summaries),
+                            }
+                        }
+                        Err(e) => ("degraded".to_owned(), Some(e), Vec::new()),
+                    },
+                };
+                ResponseOutcome::Ok {
+                    result: ResponseResult::AtspiApps {
+                        status,
+                        reason,
+                        apps,
+                    },
+                }
+            }
         };
 
         ResponseEnvelope {
