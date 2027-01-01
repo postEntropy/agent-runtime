@@ -303,6 +303,123 @@ fn rejects_non_finite_pointer_coordinates() {
 }
 
 #[test]
+fn missing_agent_socket_returns_backend_unavailable_pre_dispatch() {
+    let dir = unique_temp_dir("missing-sock");
+    let mut state = make_state(dir.join(".agent.sock"));
+
+    let resp = state.handle_line(&encode_req(
+        "req-missing",
+        Request::Key {
+            window_id: 7,
+            keycode: 30,
+            pressed: true,
+        },
+    ));
+    match resp.outcome {
+        ResponseOutcome::Err {
+            code,
+            message,
+            evidence,
+        } => {
+            assert_eq!(code, RefusalCode::BackendUnavailable);
+            assert!(message.contains("failed connecting"), "got: {message}");
+            let ev = evidence.expect("evidence included");
+            assert_eq!(ev.dispatched.status, StageStatus::Failed);
+            assert_eq!(ev.delivered.status, StageStatus::Failed);
+            assert!(!ev.must_not_auto_retry());
+        }
+        other => panic!("expected Err(BackendUnavailable), got: {other:?}"),
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn post_send_eof_or_malformed_reply_returns_uncertain_delivery() {
+    let dir = unique_temp_dir("post-send-eof");
+    let socket_path = dir.join(".agent.sock");
+    let listener = UnixListener::bind(&socket_path).expect("bind mock .agent.sock");
+
+    let handle = thread::spawn(move || {
+        // First connection: read request, close without replying (EOF).
+        let (stream, _) = listener.accept().expect("accept eof client");
+        let mut reader = BufReader::new(stream);
+        let mut req_line = String::new();
+        let _ = reader.read_line(&mut req_line).expect("read eof request");
+        drop(reader);
+
+        // Second connection: read request, reply with malformed JSON.
+        let (mut stream, _) = listener.accept().expect("accept malformed client");
+        let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+        let mut req_line = String::new();
+        let _ = reader
+            .read_line(&mut req_line)
+            .expect("read malformed request");
+        stream
+            .write_all(b"{not valid json\n")
+            .and_then(|()| stream.flush())
+            .expect("write malformed reply");
+    });
+
+    let mut state = make_state(socket_path);
+
+    let eof_resp = state.handle_line(&encode_req(
+        "req-eof",
+        Request::Key {
+            window_id: 7,
+            keycode: 30,
+            pressed: true,
+        },
+    ));
+    match eof_resp.outcome {
+        ResponseOutcome::Err {
+            code,
+            message,
+            evidence,
+        } => {
+            assert_ne!(code, RefusalCode::BackendUnavailable);
+            assert_eq!(code, RefusalCode::UncertainDelivery);
+            assert!(message.contains("closed without response"), "got: {message}");
+            let ev = evidence.expect("evidence included");
+            assert_eq!(ev.accepted.status, StageStatus::Confirmed);
+            assert_eq!(ev.dispatched.status, StageStatus::Unknown);
+            assert_eq!(ev.delivered.status, StageStatus::Unknown);
+            assert_eq!(ev.verified.status, StageStatus::Unknown);
+            assert!(ev.must_not_auto_retry());
+        }
+        other => panic!("expected Err(UncertainDelivery), got: {other:?}"),
+    }
+
+    let malformed_resp = state.handle_line(&encode_req(
+        "req-malformed",
+        Request::PointerButton {
+            window_id: 7,
+            button: 272,
+            pressed: true,
+        },
+    ));
+    match malformed_resp.outcome {
+        ResponseOutcome::Err {
+            code,
+            message,
+            evidence,
+        } => {
+            assert_ne!(code, RefusalCode::BackendUnavailable);
+            assert_eq!(code, RefusalCode::UncertainDelivery);
+            assert!(message.contains("invalid pointer_button json"), "got: {message}");
+            let ev = evidence.expect("evidence included");
+            assert_eq!(ev.dispatched.status, StageStatus::Unknown);
+            assert_eq!(ev.delivered.status, StageStatus::Unknown);
+            assert!(ev.must_not_auto_retry());
+        }
+        other => panic!("expected Err(UncertainDelivery), got: {other:?}"),
+    }
+
+    handle.join().expect("mock server joined");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn atspi_list_apps_returns_structured_status_without_crashing() {
     let dir = unique_temp_dir("atspi");
     let mut state = make_state(dir.join(".agent.sock"));

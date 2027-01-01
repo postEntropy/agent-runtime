@@ -177,6 +177,19 @@ impl ExecutionEvidence {
             verified: StageRecord::failed(r),
         }
     }
+
+    /// Evidence for a failure after writing to the compositor socket began,
+    /// where the compositor may already have processed the request.
+    pub fn uncertain_delivery(reason: impl Into<String>) -> Self {
+        let r = reason.into();
+        Self {
+            accepted: StageRecord::confirmed("agent_runtime_server"),
+            dispatched: StageRecord::unknown(r.clone()),
+            delivered: StageRecord::unknown(r.clone()),
+            processed: StageRecord::unsupported("raw_wayland_input"),
+            verified: StageRecord::unknown(r),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -227,6 +240,7 @@ pub enum RefusalCode {
     GeometryChanged,
     EventStreamDesynced,
     BackendUnavailable,
+    UncertainDelivery,
     #[serde(rename = "unsupported_xwayland")]
     UnsupportedXWayland,
     InvalidRequest,

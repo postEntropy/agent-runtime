@@ -2,7 +2,7 @@
 
 use crate::atspi::{AtspiBusState, AtspiClient};
 use crate::hyprland::HyprlandStockClient;
-use crate::hyprland_agent::HyprlandAgentClient;
+use crate::hyprland_agent::{AgentError, HyprlandAgentClient};
 use crate::lease::LeaseRegistry;
 use agent_runtime_protocol::{
     AtspiAppSummary, BackendStatus, ExecutionEvidence, RefusalCode, Request, RequestEnvelope,
@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(10);
+const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(1);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 pub const MAX_REQUEST_BYTES: usize = 16 * 1024;
 
@@ -202,14 +202,35 @@ fn raw_input_evidence(delivered_events: u64) -> ExecutionEvidence {
     }
 }
 
-fn classify_agent_error(err: &str) -> RefusalCode {
-    let lower = err.to_ascii_lowercase();
-    if lower.contains("session locked") {
-        RefusalCode::SessionLocked
-    } else if lower.contains("unsupported_xwayland") || lower.contains("xwayland") {
-        RefusalCode::UnsupportedXWayland
-    } else {
-        RefusalCode::BackendUnavailable
+fn classify_agent_error(err: &AgentError) -> (RefusalCode, ExecutionEvidence) {
+    match err {
+        AgentError::PreSend(msg) => (
+            RefusalCode::BackendUnavailable,
+            ExecutionEvidence::refused_before_dispatch(msg.clone()),
+        ),
+        AgentError::CompositorRefusal(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            let code = if lower.contains("session locked") {
+                RefusalCode::SessionLocked
+            } else if lower.contains("unsupported_xwayland") || lower.contains("xwayland") {
+                RefusalCode::UnsupportedXWayland
+            } else {
+                RefusalCode::UncertainDelivery
+            };
+            let evidence = if matches!(
+                code,
+                RefusalCode::SessionLocked | RefusalCode::UnsupportedXWayland
+            ) {
+                ExecutionEvidence::refused_before_dispatch(err.to_string())
+            } else {
+                ExecutionEvidence::uncertain_delivery(err.to_string())
+            };
+            (code, evidence)
+        }
+        AgentError::PostSend(_) => (
+            RefusalCode::UncertainDelivery,
+            ExecutionEvidence::uncertain_delivery(err.to_string()),
+        ),
     }
 }
 
@@ -358,11 +379,14 @@ impl RuntimeState {
                         evidence: raw_input_evidence(resp.delivered_events),
                     },
                 },
-                Err(e) => ResponseOutcome::Err {
-                    code: classify_agent_error(&e),
-                    evidence: Some(ExecutionEvidence::refused_before_dispatch(&e)),
-                    message: e,
-                },
+                Err(e) => {
+                    let (code, evidence) = classify_agent_error(&e);
+                    ResponseOutcome::Err {
+                        code,
+                        message: e.to_string(),
+                        evidence: Some(evidence),
+                    }
+                }
             },
             Request::PointerMove { window_id, x, y } => {
                 match self.agent.send_pointer_move(window_id, x, y) {
@@ -372,11 +396,14 @@ impl RuntimeState {
                             evidence: raw_input_evidence(resp.delivered_events),
                         },
                     },
-                    Err(e) => ResponseOutcome::Err {
-                        code: classify_agent_error(&e),
-                        evidence: Some(ExecutionEvidence::refused_before_dispatch(&e)),
-                        message: e,
-                    },
+                    Err(e) => {
+                        let (code, evidence) = classify_agent_error(&e);
+                        ResponseOutcome::Err {
+                            code,
+                            message: e.to_string(),
+                            evidence: Some(evidence),
+                        }
+                    }
                 }
             }
             Request::PointerButton {
@@ -390,11 +417,14 @@ impl RuntimeState {
                         evidence: raw_input_evidence(resp.delivered_events),
                     },
                 },
-                Err(e) => ResponseOutcome::Err {
-                    code: classify_agent_error(&e),
-                    evidence: Some(ExecutionEvidence::refused_before_dispatch(&e)),
-                    message: e,
-                },
+                Err(e) => {
+                    let (code, evidence) = classify_agent_error(&e);
+                    ResponseOutcome::Err {
+                        code,
+                        message: e.to_string(),
+                        evidence: Some(evidence),
+                    }
+                }
             },
             Request::ReleaseAgent => match self.agent.release_agent() {
                 Ok(resp) => ResponseOutcome::Ok {
@@ -403,11 +433,14 @@ impl RuntimeState {
                         delivered_events: resp.delivered_events,
                     },
                 },
-                Err(e) => ResponseOutcome::Err {
-                    code: classify_agent_error(&e),
-                    message: e,
-                    evidence: None,
-                },
+                Err(e) => {
+                    let (code, evidence) = classify_agent_error(&e);
+                    ResponseOutcome::Err {
+                        code,
+                        message: e.to_string(),
+                        evidence: Some(evidence),
+                    }
+                }
             },
             Request::AtspiListApps => {
                 let mut client = AtspiClient::connect();

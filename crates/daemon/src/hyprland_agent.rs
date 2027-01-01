@@ -5,6 +5,7 @@ use crate::server::{read_bounded_line, BoundedLineRead};
 use agent_runtime_protocol::{u64_decimal, WindowIdentity};
 use serde::{Deserialize, Serialize};
 use std::env;
+use std::fmt;
 use std::io::{BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -133,11 +134,36 @@ struct AgentErrorEnvelope {
     error: String,
 }
 
-fn check_error_response(raw: &str) -> Result<(), String> {
+/// Classifies `.agent.sock` failures by whether request bytes may already have
+/// been written to the compositor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentError {
+    /// Failed before any request bytes were written (missing socket/env,
+    /// connect failure, timeout setup, or invalid client arguments).
+    PreSend(String),
+    /// Failed after writing began (write error/partial write, read timeout,
+    /// EOF without response, oversized/invalid reply). Delivery is uncertain.
+    PostSend(String),
+    /// Explicit refusal envelope (`{"ok":false,"error":"..."}`) from `.agent.sock`.
+    CompositorRefusal(String),
+}
+
+impl fmt::Display for AgentError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PreSend(msg) | Self::PostSend(msg) => f.write_str(msg),
+            Self::CompositorRefusal(msg) => write!(f, "agent socket error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for AgentError {}
+
+fn check_error_response(raw: &str) -> Result<(), AgentError> {
     if let Ok(err) = serde_json::from_str::<AgentErrorEnvelope>(raw)
         && !err.ok
     {
-        return Err(format!("agent socket error: {}", err.error));
+        return Err(AgentError::CompositorRefusal(err.error));
     }
     Ok(())
 }
@@ -175,25 +201,41 @@ impl HyprlandAgentClient {
     }
 
     pub fn request_line(&self, command: &str) -> Result<String, String> {
-        let path = self
-            .socket_path
-            .as_ref()
-            .ok_or_else(|| "HYPRLAND_INSTANCE_SIGNATURE or XDG_RUNTIME_DIR not set".to_owned())?;
+        self.request_line_classified(command)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn request_line_classified(&self, command: &str) -> Result<String, AgentError> {
+        let path = self.socket_path.as_ref().ok_or_else(|| {
+            AgentError::PreSend(
+                "HYPRLAND_INSTANCE_SIGNATURE or XDG_RUNTIME_DIR not set".to_owned(),
+            )
+        })?;
         let mut stream = UnixStream::connect(path)
-            .map_err(|e| format!("failed connecting to {}: {e}", path.display()))?;
+            .map_err(|e| AgentError::PreSend(format!("failed connecting to {}: {e}", path.display())))?;
         stream
             .set_read_timeout(Some(AGENT_SOCKET_TIMEOUT))
-            .map_err(|e| format!("failed setting read timeout on {}: {e}", path.display()))?;
+            .map_err(|e| {
+                AgentError::PreSend(format!(
+                    "failed setting read timeout on {}: {e}",
+                    path.display()
+                ))
+            })?;
         stream
             .set_write_timeout(Some(AGENT_SOCKET_TIMEOUT))
-            .map_err(|e| format!("failed setting write timeout on {}: {e}", path.display()))?;
+            .map_err(|e| {
+                AgentError::PreSend(format!(
+                    "failed setting write timeout on {}: {e}",
+                    path.display()
+                ))
+            })?;
 
         let payload = command.trim_end_matches('\n');
         stream
             .write_all(payload.as_bytes())
             .and_then(|()| stream.write_all(b"\n"))
             .and_then(|()| stream.flush())
-            .map_err(|e| format!("agent socket write failed: {e}"))?;
+            .map_err(|e| AgentError::PostSend(format!("agent socket write failed: {e}")))?;
 
         let mut reader = BufReader::new(&stream);
         let mut buf = Vec::new();
@@ -201,27 +243,30 @@ impl HyprlandAgentClient {
             BoundedLineRead::Line => {}
             BoundedLineRead::Eof if !buf.is_empty() => {}
             BoundedLineRead::Eof => {
-                return Err(format!(
+                return Err(AgentError::PostSend(format!(
                     "agent socket closed without response for '{payload}'"
-                ));
+                )));
             }
             BoundedLineRead::WouldBlock => {
-                return Err(format!(
+                return Err(AgentError::PostSend(format!(
                     "agent socket timed out waiting for response to '{payload}'"
-                ));
+                )));
             }
             BoundedLineRead::TooLong => {
-                return Err(format!(
+                return Err(AgentError::PostSend(format!(
                     "agent socket response exceeded {MAX_AGENT_RESP_BYTES} bytes"
-                ));
+                )));
             }
             BoundedLineRead::IoError(e) => {
-                return Err(format!("agent socket read failed: {e}"));
+                return Err(AgentError::PostSend(format!(
+                    "agent socket read failed: {e}"
+                )));
             }
         }
 
-        let raw = String::from_utf8(buf)
-            .map_err(|e| format!("agent socket response is not valid utf-8: {e}"))?;
+        let raw = String::from_utf8(buf).map_err(|e| {
+            AgentError::PostSend(format!("agent socket response is not valid utf-8: {e}"))
+        })?;
         let trimmed = raw.trim_end_matches(['\r', '\n']);
         check_error_response(trimmed)?;
         Ok(trimmed.to_owned())
@@ -262,13 +307,15 @@ impl HyprlandAgentClient {
         window_id: u64,
         keycode: u32,
         pressed: bool,
-    ) -> Result<AgentInputResponse, String> {
+    ) -> Result<AgentInputResponse, AgentError> {
         let state = if pressed { "down" } else { "up" };
-        let raw = self.request_line(&format!("key {window_id} {keycode} {state}"))?;
-        let resp: AgentInputResponse =
-            serde_json::from_str(&raw).map_err(|e| format!("invalid key json: {e}"))?;
+        let raw = self.request_line_classified(&format!("key {window_id} {keycode} {state}"))?;
+        let resp: AgentInputResponse = serde_json::from_str(&raw)
+            .map_err(|e| AgentError::PostSend(format!("invalid key json: {e}")))?;
         if !resp.ok {
-            return Err("agent socket key returned ok=false".to_owned());
+            return Err(AgentError::PostSend(
+                "agent socket key returned ok=false".to_owned(),
+            ));
         }
         Ok(resp)
     }
@@ -278,15 +325,19 @@ impl HyprlandAgentClient {
         window_id: u64,
         x: f64,
         y: f64,
-    ) -> Result<AgentInputResponse, String> {
+    ) -> Result<AgentInputResponse, AgentError> {
         if !x.is_finite() || !y.is_finite() {
-            return Err("pointer_move coordinates must be finite numbers".to_owned());
+            return Err(AgentError::PreSend(
+                "pointer_move coordinates must be finite numbers".to_owned(),
+            ));
         }
-        let raw = self.request_line(&format!("pointer_move {window_id} {x} {y}"))?;
-        let resp: AgentInputResponse =
-            serde_json::from_str(&raw).map_err(|e| format!("invalid pointer_move json: {e}"))?;
+        let raw = self.request_line_classified(&format!("pointer_move {window_id} {x} {y}"))?;
+        let resp: AgentInputResponse = serde_json::from_str(&raw)
+            .map_err(|e| AgentError::PostSend(format!("invalid pointer_move json: {e}")))?;
         if !resp.ok {
-            return Err("agent socket pointer_move returned ok=false".to_owned());
+            return Err(AgentError::PostSend(
+                "agent socket pointer_move returned ok=false".to_owned(),
+            ));
         }
         Ok(resp)
     }
@@ -296,23 +347,28 @@ impl HyprlandAgentClient {
         window_id: u64,
         button: u32,
         pressed: bool,
-    ) -> Result<AgentInputResponse, String> {
+    ) -> Result<AgentInputResponse, AgentError> {
         let state = if pressed { "down" } else { "up" };
-        let raw = self.request_line(&format!("pointer_button {window_id} {button} {state}"))?;
-        let resp: AgentInputResponse =
-            serde_json::from_str(&raw).map_err(|e| format!("invalid pointer_button json: {e}"))?;
+        let raw =
+            self.request_line_classified(&format!("pointer_button {window_id} {button} {state}"))?;
+        let resp: AgentInputResponse = serde_json::from_str(&raw)
+            .map_err(|e| AgentError::PostSend(format!("invalid pointer_button json: {e}")))?;
         if !resp.ok {
-            return Err("agent socket pointer_button returned ok=false".to_owned());
+            return Err(AgentError::PostSend(
+                "agent socket pointer_button returned ok=false".to_owned(),
+            ));
         }
         Ok(resp)
     }
 
-    pub fn release_agent(&self) -> Result<AgentReleaseResponse, String> {
-        let raw = self.request_line("release_agent")?;
-        let resp: AgentReleaseResponse =
-            serde_json::from_str(&raw).map_err(|e| format!("invalid release_agent json: {e}"))?;
+    pub fn release_agent(&self) -> Result<AgentReleaseResponse, AgentError> {
+        let raw = self.request_line_classified("release_agent")?;
+        let resp: AgentReleaseResponse = serde_json::from_str(&raw)
+            .map_err(|e| AgentError::PostSend(format!("invalid release_agent json: {e}")))?;
         if !resp.ok {
-            return Err("agent socket release_agent returned ok=false".to_owned());
+            return Err(AgentError::PostSend(
+                "agent socket release_agent returned ok=false".to_owned(),
+            ));
         }
         Ok(resp)
     }
