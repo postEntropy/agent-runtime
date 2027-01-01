@@ -102,6 +102,31 @@ pub struct AgentRevokeAllResponse {
     pub delivered_events: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentInputResponse {
+    pub ok: bool,
+    #[serde(with = "u64_decimal")]
+    pub window_id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keycode: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub button: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pressed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<f64>,
+    pub delivered_events: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentReleaseResponse {
+    pub ok: bool,
+    pub release_actions: u64,
+    pub delivered_events: u64,
+}
+
 #[derive(Debug, Deserialize)]
 struct AgentErrorEnvelope {
     ok: bool,
@@ -228,6 +253,66 @@ impl HyprlandAgentClient {
             serde_json::from_str(&raw).map_err(|e| format!("invalid revoke_all json: {e}"))?;
         if !resp.ok {
             return Err("agent socket revoke_all returned ok=false".to_owned());
+        }
+        Ok(resp)
+    }
+
+    pub fn send_key(
+        &self,
+        window_id: u64,
+        keycode: u32,
+        pressed: bool,
+    ) -> Result<AgentInputResponse, String> {
+        let state = if pressed { "down" } else { "up" };
+        let raw = self.request_line(&format!("key {window_id} {keycode} {state}"))?;
+        let resp: AgentInputResponse =
+            serde_json::from_str(&raw).map_err(|e| format!("invalid key json: {e}"))?;
+        if !resp.ok {
+            return Err("agent socket key returned ok=false".to_owned());
+        }
+        Ok(resp)
+    }
+
+    pub fn send_pointer_move(
+        &self,
+        window_id: u64,
+        x: f64,
+        y: f64,
+    ) -> Result<AgentInputResponse, String> {
+        if !x.is_finite() || !y.is_finite() {
+            return Err("pointer_move coordinates must be finite numbers".to_owned());
+        }
+        let raw = self.request_line(&format!("pointer_move {window_id} {x} {y}"))?;
+        let resp: AgentInputResponse =
+            serde_json::from_str(&raw).map_err(|e| format!("invalid pointer_move json: {e}"))?;
+        if !resp.ok {
+            return Err("agent socket pointer_move returned ok=false".to_owned());
+        }
+        Ok(resp)
+    }
+
+    pub fn send_pointer_button(
+        &self,
+        window_id: u64,
+        button: u32,
+        pressed: bool,
+    ) -> Result<AgentInputResponse, String> {
+        let state = if pressed { "down" } else { "up" };
+        let raw = self.request_line(&format!("pointer_button {window_id} {button} {state}"))?;
+        let resp: AgentInputResponse =
+            serde_json::from_str(&raw).map_err(|e| format!("invalid pointer_button json: {e}"))?;
+        if !resp.ok {
+            return Err("agent socket pointer_button returned ok=false".to_owned());
+        }
+        Ok(resp)
+    }
+
+    pub fn release_agent(&self) -> Result<AgentReleaseResponse, String> {
+        let raw = self.request_line("release_agent")?;
+        let resp: AgentReleaseResponse =
+            serde_json::from_str(&raw).map_err(|e| format!("invalid release_agent json: {e}"))?;
+        if !resp.ok {
+            return Err("agent socket release_agent returned ok=false".to_owned());
         }
         Ok(resp)
     }

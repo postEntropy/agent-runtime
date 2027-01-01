@@ -267,6 +267,15 @@ pub struct RequestEnvelope {
     pub request: Request,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AtspiAppSummary {
+    pub bus_name: String,
+    pub path: String,
+    pub name: String,
+    pub role: String,
+    pub child_count: i32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
@@ -280,6 +289,26 @@ pub enum Request {
         capability: Capability,
         geometry: Option<[i32; 4]>,
     },
+    Key {
+        #[serde(with = "u64_decimal")]
+        window_id: u64,
+        keycode: u32,
+        pressed: bool,
+    },
+    PointerMove {
+        #[serde(with = "u64_decimal")]
+        window_id: u64,
+        x: f64,
+        y: f64,
+    },
+    PointerButton {
+        #[serde(with = "u64_decimal")]
+        window_id: u64,
+        button: u32,
+        pressed: bool,
+    },
+    ReleaseAgent,
+    AtspiListApps,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -311,6 +340,19 @@ pub enum ResponseResult {
     ActiveWindow { window: Option<WindowSummary> },
     LeaseRevoked { lease_id: String, reason: RevocationReason },
     ActionValidated { lease_id: String, evidence: ExecutionEvidence },
+    InputDelivered {
+        delivered_events: u64,
+        evidence: ExecutionEvidence,
+    },
+    AgentReleased {
+        release_actions: u64,
+        delivered_events: u64,
+    },
+    AtspiApps {
+        status: String,
+        reason: Option<String>,
+        apps: Vec<AtspiAppSummary>,
+    },
 }
 
 /// Classify `hyprctl -j cua:status` JSON into a structured plugin state.
