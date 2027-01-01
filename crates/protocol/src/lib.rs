@@ -49,7 +49,11 @@ pub mod u64_decimal {
             where
                 E: de::Error,
             {
-                if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                if value.is_empty()
+                    || value.len() > 20
+                    || !value.bytes().all(|b| b.is_ascii_digit())
+                    || (value.len() > 1 && value.starts_with('0'))
+                {
                     return Err(E::custom(format!(
                         "invalid canonical decimal u64 string '{value}'"
                     )));

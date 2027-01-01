@@ -4,8 +4,11 @@
 use agent_runtime_protocol::{
     Capability, ExecutionEvidence, RefusalCode, RevocationReason, StageRecord, WindowIdentity,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
+
+pub const MAX_REPLAY_IDS: usize = 4096;
+pub const MAX_REQUEST_ID_BYTES: usize = 128;
 
 #[derive(Debug, Clone)]
 pub struct WindowLease {
@@ -23,10 +26,12 @@ pub struct LeaseRegistry {
     compositor_instance_id: String,
     session_locked: bool,
     event_stream_synced: bool,
-    last_event_seq: u64,
+    last_event_seq: Option<u64>,
     next_lease_seq: u64,
     leases: HashMap<String, WindowLease>,
     seen_request_ids: HashSet<String>,
+    /// FIFO order of `(request_id, lease_id)` entries for bounded pruning.
+    seen_request_order: VecDeque<(String, Option<String>)>,
     revocations_total: u64,
 }
 
@@ -43,10 +48,11 @@ impl LeaseRegistry {
             compositor_instance_id: compositor_instance_id.into(),
             session_locked: false,
             event_stream_synced: true,
-            last_event_seq: 0,
+            last_event_seq: None,
             next_lease_seq: 1,
             leases: HashMap::new(),
             seen_request_ids: HashSet::new(),
+            seen_request_order: VecDeque::new(),
             revocations_total: 0,
         }
     }
@@ -63,6 +69,10 @@ impl LeaseRegistry {
         self.event_stream_synced
     }
 
+    pub fn replay_cache_len(&self) -> usize {
+        self.seen_request_ids.len()
+    }
+
     pub fn active_lease_count(&self, now: Instant) -> usize {
         self.leases
             .values()
@@ -74,12 +84,53 @@ impl LeaseRegistry {
         self.revocations_total
     }
 
-    /// Record a request_id for duplicate suppression. Returns `false` if seen.
-    pub fn register_request_id(&mut self, request_id: &str) -> bool {
-        if request_id.is_empty() {
+    fn record_request_id_for_lease(&mut self, request_id: &str, lease_id: Option<&str>) -> bool {
+        if request_id.is_empty() || request_id.len() > MAX_REQUEST_ID_BYTES {
             return false;
         }
-        self.seen_request_ids.insert(request_id.to_owned())
+        if self.seen_request_ids.contains(request_id) {
+            return false;
+        }
+        if self.seen_request_ids.len() >= MAX_REPLAY_IDS {
+            return false;
+        }
+        let owned = request_id.to_owned();
+        self.seen_request_ids.insert(owned.clone());
+        self.seen_request_order
+            .push_back((owned, lease_id.map(ToOwned::to_owned)));
+        true
+    }
+
+    /// Record a request_id for duplicate suppression. Returns `false` if invalid,
+    /// already seen, or the replay cache is at capacity (`MAX_REPLAY_IDS`).
+    pub fn register_request_id(&mut self, request_id: &str) -> bool {
+        self.record_request_id_for_lease(request_id, None)
+    }
+
+    /// Remove expired/revoked leases and release replay cache entries bound to
+    /// those inactive leases. Returns the number of leases removed.
+    pub fn prune_inactive_leases(&mut self, now: Instant) -> usize {
+        for lease in self.leases.values_mut() {
+            if lease.revoked.is_none() && now >= lease.expires_at {
+                lease.revoked = Some(RevocationReason::Expired);
+                self.revocations_total += 1;
+            }
+        }
+        let before = self.leases.len();
+        self.leases.retain(|_, lease| lease.revoked.is_none());
+        let removed = before.saturating_sub(self.leases.len());
+
+        let leases = &self.leases;
+        let seen = &mut self.seen_request_ids;
+        self.seen_request_order.retain(|(req_id, lease_id)| match lease_id {
+            Some(id) if !leases.contains_key(id) => {
+                seen.remove(req_id);
+                false
+            }
+            _ => true,
+        });
+
+        removed
     }
 
     /// Mint a lease after external approval broker verification.
@@ -135,12 +186,6 @@ impl LeaseRegistry {
             }))
         };
 
-        if !self.register_request_id(request_id) {
-            return refuse(
-                RefusalCode::DuplicateRequestId,
-                "duplicate or empty request_id",
-            );
-        }
         if self.session_locked {
             return refuse(RefusalCode::SessionLocked, "session is locked");
         }
@@ -155,6 +200,15 @@ impl LeaseRegistry {
                 RefusalCode::CompositorRestarted,
                 "compositor instance id mismatch",
             );
+        }
+        if request_id.is_empty() || request_id.len() > MAX_REQUEST_ID_BYTES {
+            return refuse(
+                RefusalCode::InvalidRequest,
+                "request_id must be non-empty and at most 128 bytes",
+            );
+        }
+        if self.seen_request_ids.contains(request_id) {
+            return refuse(RefusalCode::DuplicateRequestId, "duplicate request_id");
         }
 
         let Some(lease) = self.leases.get_mut(lease_id) else {
@@ -184,12 +238,19 @@ impl LeaseRegistry {
                 "lease lacks requested capability",
             );
         }
-        if let (Some(expected), Some(actual)) = (lease.geometry, geometry)
-            && expected != actual
+        if let Some(expected) = lease.geometry
+            && geometry != Some(expected)
         {
             return refuse(
                 RefusalCode::GeometryChanged,
-                "window geometry changed since lease/capture",
+                "window geometry missing or changed since lease/capture",
+            );
+        }
+
+        if !self.record_request_id_for_lease(request_id, Some(lease_id)) {
+            return refuse(
+                RefusalCode::InvalidRequest,
+                "replay cache capacity reached; prune inactive leases",
             );
         }
 
@@ -239,12 +300,25 @@ impl LeaseRegistry {
     }
 
     pub fn on_event_seq(&mut self, seq: u64) -> bool {
-        if self.last_event_seq != 0 && seq != self.last_event_seq + 1 {
+        if seq == 0 {
             self.on_event_overflow();
             return false;
         }
-        self.last_event_seq = seq;
-        true
+        if let Some(last) = self.last_event_seq {
+            match last.checked_add(1) {
+                Some(expected) if seq == expected => {
+                    self.last_event_seq = Some(seq);
+                    true
+                }
+                _ => {
+                    self.on_event_overflow();
+                    false
+                }
+            }
+        } else {
+            self.last_event_seq = Some(seq);
+            true
+        }
     }
 
     pub fn on_event_overflow(&mut self) -> usize {
@@ -253,7 +327,7 @@ impl LeaseRegistry {
     }
 
     pub fn on_snapshot_reconciled(&mut self, new_seq: u64) {
-        self.last_event_seq = new_seq;
+        self.last_event_seq = (new_seq != 0).then_some(new_seq);
         self.event_stream_synced = true;
     }
 
@@ -269,7 +343,7 @@ impl LeaseRegistry {
     pub fn on_compositor_restart(&mut self, new_instance_id: impl Into<String>) -> usize {
         let revoked = self.revoke_all(RevocationReason::CompositorRestart);
         self.compositor_instance_id = new_instance_id.into();
-        self.last_event_seq = 0;
+        self.last_event_seq = None;
         self.event_stream_synced = false;
         revoked
     }
@@ -355,11 +429,14 @@ mod tests {
             {
                 stale_accepts += 1;
             }
+
+            reg.prune_inactive_leases(base);
         }
 
         assert_eq!(stale_accepts, 0);
         assert_eq!(reg.active_lease_count(base), 0);
         assert_eq!(reg.revocations_total(), 10_000);
+        assert_eq!(reg.replay_cache_len(), 0);
     }
 
     #[test]
@@ -466,5 +543,130 @@ mod tests {
             verified: StageRecord::unknown("no_predicate_supplied"),
         };
         assert!(ev.must_not_auto_retry());
+    }
+
+    #[test]
+    fn duplicate_request_id_while_locked_still_returns_session_locked() {
+        let mut reg = LeaseRegistry::new("inst-1");
+        let now = Instant::now();
+        let ident = id("inst-1", 10, 2, 1);
+        let lease = reg
+            .mint_lease("milo", ident.clone(), [Capability::Input], None, Duration::from_secs(60), now)
+            .unwrap();
+
+        assert!(reg
+            .validate_action(&lease.lease_id, &ident, Capability::Input, None, "dup-req", now)
+            .is_ok());
+        reg.on_session_lock(true);
+
+        let err = reg
+            .validate_action(&lease.lease_id, &ident, Capability::Input, None, "dup-req", now)
+            .unwrap_err();
+        assert_eq!(err.code, RefusalCode::SessionLocked);
+    }
+
+    #[test]
+    fn empty_and_oversized_request_ids_return_invalid_request_without_poisoning_cache() {
+        let mut reg = LeaseRegistry::new("inst-1");
+        let now = Instant::now();
+        let ident = id("inst-1", 10, 2, 1);
+        let lease = reg
+            .mint_lease("milo", ident.clone(), [Capability::Input], None, Duration::from_secs(60), now)
+            .unwrap();
+
+        let err_empty = reg
+            .validate_action(&lease.lease_id, &ident, Capability::Input, None, "", now)
+            .unwrap_err();
+        assert_eq!(err_empty.code, RefusalCode::InvalidRequest);
+
+        let big = "a".repeat(MAX_REQUEST_ID_BYTES + 1);
+        let err_big = reg
+            .validate_action(&lease.lease_id, &ident, Capability::Input, None, &big, now)
+            .unwrap_err();
+        assert_eq!(err_big.code, RefusalCode::InvalidRequest);
+
+        // Missing lease refusal also must not poison replay cache.
+        let err_missing = reg
+            .validate_action("missing", &ident, Capability::Input, None, "retry-ok", now)
+            .unwrap_err();
+        assert_eq!(err_missing.code, RefusalCode::LeaseNotFound);
+        assert_eq!(reg.replay_cache_len(), 0);
+
+        // Reusing "retry-ok" against a valid lease must succeed.
+        assert!(reg
+            .validate_action(&lease.lease_id, &ident, Capability::Input, None, "retry-ok", now)
+            .is_ok());
+        assert_eq!(reg.replay_cache_len(), 1);
+    }
+
+    #[test]
+    fn event_seq_rejects_zero_and_handles_u64_max_without_wrap() {
+        let mut reg = LeaseRegistry::new("inst-1");
+        assert!(!reg.on_event_seq(0));
+        assert!(!reg.event_stream_synced());
+
+        reg.on_snapshot_reconciled(u64::MAX - 1);
+        assert!(reg.on_event_seq(u64::MAX));
+        assert!(reg.event_stream_synced());
+
+        // Next event after u64::MAX cannot wrap to 0 or increment; must fail closed.
+        assert!(!reg.on_event_seq(0));
+        assert!(!reg.event_stream_synced());
+    }
+
+    #[test]
+    fn geometry_bound_lease_rejects_missing_geometry() {
+        let mut reg = LeaseRegistry::new("inst-1");
+        let now = Instant::now();
+        let ident = id("inst-1", 10, 2, 1);
+        let lease = reg
+            .mint_lease(
+                "milo",
+                ident.clone(),
+                [Capability::Input],
+                Some([10, 20, 800, 600]),
+                Duration::from_secs(60),
+                now,
+            )
+            .unwrap();
+
+        let err = reg
+            .validate_action(&lease.lease_id, &ident, Capability::Input, None, "r-none", now)
+            .unwrap_err();
+        assert_eq!(err.code, RefusalCode::GeometryChanged);
+        assert_eq!(reg.replay_cache_len(), 0);
+    }
+
+    #[test]
+    fn replay_cache_fails_closed_at_capacity_until_pruned() {
+        let mut reg = LeaseRegistry::new("inst-1");
+        let now = Instant::now();
+        let ident = id("inst-1", 10, 2, 1);
+        let lease = reg
+            .mint_lease("milo", ident.clone(), [Capability::Observe], None, Duration::from_secs(60), now)
+            .unwrap();
+
+        for i in 0..MAX_REPLAY_IDS {
+            assert!(reg
+                .validate_action(
+                    &lease.lease_id,
+                    &ident,
+                    Capability::Observe,
+                    None,
+                    &format!("r-{i}"),
+                    now,
+                )
+                .is_ok());
+        }
+        assert_eq!(reg.replay_cache_len(), MAX_REPLAY_IDS);
+
+        let err = reg
+            .validate_action(&lease.lease_id, &ident, Capability::Observe, None, "r-overflow", now)
+            .unwrap_err();
+        assert_eq!(err.code, RefusalCode::InvalidRequest);
+
+        assert_eq!(reg.revoke_window(10, RevocationReason::WindowDestroyed), 1);
+        assert_eq!(reg.prune_inactive_leases(now), 1);
+        assert_eq!(reg.replay_cache_len(), 0);
     }
 }

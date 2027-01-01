@@ -115,8 +115,8 @@ fn main() {
             for _ in 0..20 {
                 let t0 = Instant::now();
                 let apps = client
-                    .list_desktop_apps()
-                    .expect("AtspiClient::list_desktop_apps failed");
+                    .list_desktop_apps_unchecked()
+                    .expect("AtspiClient::list_desktop_apps_unchecked failed");
                 rust_samples.push(t0.elapsed().as_secs_f64() * 1000.0);
                 rust_apps = apps;
             }

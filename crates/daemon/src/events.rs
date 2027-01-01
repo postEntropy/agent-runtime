@@ -2,15 +2,17 @@
 //! events (ADR 0001 Blood spike & ADR 0003).
 
 use crate::lease::LeaseRegistry;
+use crate::server::{read_bounded_line, BoundedLineRead};
 use agent_runtime_protocol::RevocationReason;
 use std::env;
 use std::fmt;
-use std::io::{self, BufRead, BufReader};
+use std::io::{self, BufReader};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub const WINDOW_LIFECYCLE_PREFIX: &str = "windowlifecycle>>";
+pub const MAX_EVENT_BYTES: usize = 16 * 1024;
 
 /// Lifecycle phase emitted on Hyprland Socket2 `windowlifecycle>>` lines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -203,9 +205,11 @@ pub enum Socket2Step {
     Lifecycle(LifecycleOutcome),
     /// A non-lifecycle Socket2 line was skipped.
     Ignored,
-    /// A malformed `windowlifecycle>>` line triggered fail-closed overflow revocation.
+    /// Idle read timeout occurred; any partial line buffer was preserved.
+    Timeout,
+    /// A malformed or oversized `windowlifecycle>>` line triggered fail-closed overflow revocation.
     Malformed { error: String, revoked: usize },
-    /// Socket2 reached EOF or disconnected; fail-closed overflow revocation ran.
+    /// Socket2 reached EOF (including unterminated partial line) or disconnected; fail-closed overflow revocation ran.
     Disconnected { revoked: usize },
 }
 
@@ -213,6 +217,7 @@ pub enum Socket2Step {
 pub struct Socket2Client {
     path: PathBuf,
     reader: BufReader<UnixStream>,
+    pending: Vec<u8>,
 }
 
 impl Socket2Client {
@@ -241,6 +246,7 @@ impl Socket2Client {
         Ok(Self {
             path: path.to_path_buf(),
             reader: BufReader::new(stream),
+            pending: Vec::new(),
         })
     }
 
@@ -252,26 +258,45 @@ impl Socket2Client {
         self.reader.get_ref().set_read_timeout(timeout)
     }
 
-    /// Read the next line and reconcile `registry`.
+    /// Read the next newline-terminated event line and reconcile `registry`.
     ///
-    /// On EOF or fatal read error, triggers fail-closed `registry.on_event_overflow()`
-    /// and returns `Socket2Step::Disconnected`.
+    /// - On `WouldBlock`/`TimedOut`, preserves any partial line in `self.pending`
+    ///   and returns `Socket2Step::Timeout` without disconnecting.
+    /// - On EOF (including an unterminated partial line) or fatal read error,
+    ///   triggers fail-closed `registry.on_event_overflow()` and returns
+    ///   `Socket2Step::Disconnected`.
+    /// - On lines exceeding `MAX_EVENT_BYTES`, triggers `on_event_overflow()`
+    ///   and returns `Socket2Step::Malformed`.
     pub fn next_step(&mut self, registry: &mut LeaseRegistry) -> Socket2Step {
-        let mut line = String::new();
-        loop {
-            match self.reader.read_line(&mut line) {
-                Ok(0) => {
-                    let revoked = registry.on_event_overflow();
-                    return Socket2Step::Disconnected { revoked };
-                }
-                Ok(_) => break,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => {
-                    let revoked = registry.on_event_overflow();
-                    return Socket2Step::Disconnected { revoked };
-                }
+        match read_bounded_line(&mut self.reader, &mut self.pending, MAX_EVENT_BYTES) {
+            BoundedLineRead::WouldBlock => return Socket2Step::Timeout,
+            BoundedLineRead::Eof | BoundedLineRead::IoError(_) => {
+                self.pending.clear();
+                let revoked = registry.on_event_overflow();
+                return Socket2Step::Disconnected { revoked };
             }
+            BoundedLineRead::TooLong => {
+                self.pending.clear();
+                let revoked = registry.on_event_overflow();
+                return Socket2Step::Malformed {
+                    error: format!("event line exceeded {MAX_EVENT_BYTES} bytes"),
+                    revoked,
+                };
+            }
+            BoundedLineRead::Line => {}
         }
+
+        let raw = std::mem::take(&mut self.pending);
+        let line = match String::from_utf8(raw) {
+            Ok(s) => s,
+            Err(e) => {
+                let revoked = registry.on_event_overflow();
+                return Socket2Step::Malformed {
+                    error: format!("invalid utf-8 event line: {e}"),
+                    revoked,
+                };
+            }
+        };
 
         if !line.starts_with(WINDOW_LIFECYCLE_PREFIX) {
             return Socket2Step::Ignored;

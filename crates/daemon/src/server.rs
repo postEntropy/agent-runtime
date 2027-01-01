@@ -18,6 +18,49 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(10);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+pub const MAX_REQUEST_BYTES: usize = 16 * 1024;
+
+pub(crate) enum BoundedLineRead {
+    Line,
+    Eof,
+    WouldBlock,
+    TooLong,
+    IoError(io::Error),
+}
+
+/// Read up to `max_bytes` from `reader` into `buf` until `'\n'`, preserving
+/// partial bytes across `WouldBlock`/`TimedOut` timeouts.
+pub(crate) fn read_bounded_line(
+    reader: &mut impl BufRead,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> BoundedLineRead {
+    loop {
+        let chunk = match reader.fill_buf() {
+            Ok(c) => c,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                return BoundedLineRead::WouldBlock;
+            }
+            Err(e) => return BoundedLineRead::IoError(e),
+        };
+        if chunk.is_empty() {
+            return BoundedLineRead::Eof;
+        }
+        let newline_pos = chunk.iter().position(|&b| b == b'\n');
+        let take = newline_pos.map_or(chunk.len(), |idx| idx + 1);
+        if buf.len().saturating_add(take) > max_bytes {
+            reader.consume(take);
+            return BoundedLineRead::TooLong;
+        }
+        buf.extend_from_slice(&chunk[..take]);
+        reader.consume(take);
+        if newline_pos.is_some() {
+            return BoundedLineRead::Line;
+        }
+    }
+}
 
 /// Kernel-supplied peer identity from `SO_PEERCRED` on Linux Unix-domain sockets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,10 +99,16 @@ pub fn read_peer_credentials(stream: &UnixStream) -> io::Result<PeerCredentials>
             ),
         ));
     }
-    if cred.pid < 0 {
+    if cred.pid <= 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("unexpected negative peer pid: {}", cred.pid),
+            format!("unexpected non-positive peer pid: {}", cred.pid),
+        ));
+    }
+    if cred.uid == u32::MAX {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected invalid peer uid (u32::MAX)",
         ));
     }
     Ok(PeerCredentials {
@@ -87,8 +136,21 @@ pub fn current_effective_uid() -> u32 {
     0
 }
 
-/// Verify that a connected peer's effective UID matches the daemon's UID.
+/// Verify that a connected peer's effective UID matches the daemon's UID and
+/// that kernel credentials are not sentinel/invalid values.
 pub fn verify_peer_uid(creds: PeerCredentials, expected_uid: u32) -> Result<PeerCredentials, String> {
+    if creds.pid == 0 {
+        return Err(format!(
+            "rejected peer with invalid pid=0 uid={} gid={}",
+            creds.uid, creds.gid
+        ));
+    }
+    if creds.uid == u32::MAX {
+        return Err(format!(
+            "rejected peer pid={} with invalid uid=u32::MAX gid={}",
+            creds.pid, creds.gid
+        ));
+    }
     if creds.uid == expected_uid {
         Ok(creds)
     } else {
@@ -375,28 +437,39 @@ pub fn handle_connection(
     }
 
     let _ = stream.set_read_timeout(Some(ACCEPT_POLL_INTERVAL));
+    let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
     let mut writer = stream
         .try_clone()
         .map_err(|e| format!("failed cloning client stream for peer pid={}: {e}", creds.pid))?;
     let mut reader = BufReader::new(stream);
-    let mut line = String::new();
+    let mut pending = Vec::new();
     loop {
         if shutdown.load(Ordering::Acquire) {
             break;
         }
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => break,
-            Ok(_) => {}
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
-                ) =>
-            {
-                continue;
+        match read_bounded_line(&mut reader, &mut pending, MAX_REQUEST_BYTES) {
+            BoundedLineRead::Eof => break,
+            BoundedLineRead::WouldBlock => continue,
+            BoundedLineRead::TooLong => {
+                pending.clear();
+                let resp = ResponseEnvelope {
+                    version: PROTOCOL_VERSION,
+                    request_id: String::new(),
+                    outcome: ResponseOutcome::Err {
+                        code: RefusalCode::InvalidRequest,
+                        message: format!(
+                            "request line exceeds maximum allowed size of {MAX_REQUEST_BYTES} bytes"
+                        ),
+                        evidence: None,
+                    },
+                };
+                if let Ok(mut encoded) = serde_json::to_string(&resp) {
+                    encoded.push('\n');
+                    let _ = writer.write_all(encoded.as_bytes());
+                }
+                break;
             }
-            Err(e)
+            BoundedLineRead::IoError(e)
                 if matches!(
                     e.kind(),
                     io::ErrorKind::ConnectionReset
@@ -406,14 +479,52 @@ pub fn handle_connection(
             {
                 break;
             }
-            Err(e) => {
+            BoundedLineRead::IoError(e) => {
                 return Err(format!("read error from peer pid={}: {e}", creds.pid));
             }
+            BoundedLineRead::Line => {}
         }
+        let line = match std::str::from_utf8(&pending) {
+            Ok(s) => s,
+            Err(e) => {
+                let resp = ResponseEnvelope {
+                    version: PROTOCOL_VERSION,
+                    request_id: String::new(),
+                    outcome: ResponseOutcome::Err {
+                        code: RefusalCode::InvalidRequest,
+                        message: format!("invalid utf-8 request line: {e}"),
+                        evidence: None,
+                    },
+                };
+                pending.clear();
+                let mut encoded = match serde_json::to_string(&resp) {
+                    Ok(s) => s,
+                    Err(ser_err) => {
+                        return Err(format!(
+                            "failed serializing response for peer pid={}: {ser_err}",
+                            creds.pid
+                        ));
+                    }
+                };
+                encoded.push('\n');
+                if let Err(io_err) = writer.write_all(encoded.as_bytes()) {
+                    if matches!(
+                        io_err.kind(),
+                        io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                    ) {
+                        break;
+                    }
+                    return Err(format!("write error to peer pid={}: {io_err}", creds.pid));
+                }
+                continue;
+            }
+        };
         if line.trim().is_empty() {
+            pending.clear();
             continue;
         }
-        let resp = state.handle_line(&line);
+        let resp = state.handle_line(line);
+        pending.clear();
         let mut encoded = match serde_json::to_string(&resp) {
             Ok(s) => s,
             Err(e) => {

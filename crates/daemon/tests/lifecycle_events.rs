@@ -70,7 +70,27 @@ fn u64_decimal_accepts_integers_for_compat_and_rejects_malformed_strings() {
     assert_eq!(decoded.surface_id, (1u64 << 53) + 1);
     assert_eq!(decoded.mapping_generation, 7);
 
-    for bad in [r#""""#, r#""-1""#, r#""+1""#, r#""abc""#, r#""18446744073709551616""#] {
+    for valid_str in ["0", "1", "42", "18446744073709551615"] {
+        let raw = format!(
+            r#"{{"compositor_instance_id":"i","window_id":"{valid_str}","surface_id":"0","mapping_generation":"0"}}"#
+        );
+        let decoded: WindowIdentity =
+            serde_json::from_str(&raw).expect("valid canonical decimal string must deserialize");
+        assert_eq!(decoded.window_id.to_string(), valid_str);
+    }
+
+    for bad in [
+        r#""""#,
+        r#""00""#,
+        r#""01""#,
+        r#""00042""#,
+        r#""000000000000000000001""#,
+        r#""123456789012345678901""#,
+        r#""-1""#,
+        r#""+1""#,
+        r#""abc""#,
+        r#""18446744073709551616""#,
+    ] {
         let raw = format!(
             r#"{{"compositor_instance_id":"i","window_id":{bad},"surface_id":"1","mapping_generation":"1"}}"#
         );
@@ -397,6 +417,87 @@ fn socket2_malformed_lifecycle_line_triggers_fail_closed_revocation() {
         Socket2Step::Malformed { revoked, .. } => assert_eq!(revoked, 1),
         other => panic!("expected Malformed step, got {other:?}"),
     }
+    assert!(!reg.event_stream_synced());
+    assert_eq!(reg.active_lease_count(now), 0);
+
+    server.join().expect("mock server thread finished");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn socket2_preserves_partial_line_across_timeout_and_completes_on_newline() {
+    let dir = unique_temp_dir("socket2-partial-timeout");
+    let sock_path = dir.join(".socket2.sock");
+    let listener = UnixListener::bind(&sock_path).expect("bind mock socket2");
+
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept client");
+        stream
+            .write_all(b"windowlifecycle>>inst-p,1,created,")
+            .expect("write first half");
+        stream.flush().expect("flush");
+        thread::sleep(Duration::from_millis(120));
+        stream
+            .write_all(b"0x55,10,1\n")
+            .expect("write second half");
+        stream.flush().expect("flush");
+    });
+
+    let mut reg = LeaseRegistry::new("inst-p");
+    let mut client = Socket2Client::connect(&sock_path).expect("connect Socket2Client");
+    client
+        .set_read_timeout(Some(Duration::from_millis(30)))
+        .expect("set read timeout");
+
+    assert_eq!(client.next_step(&mut reg), Socket2Step::Timeout);
+    assert!(reg.event_stream_synced());
+
+    // Wait for the remainder and confirm the reassembled line parses cleanly.
+    let mut got_observed = false;
+    for _ in 0..20 {
+        match client.next_step(&mut reg) {
+            Socket2Step::Timeout => continue,
+            Socket2Step::Lifecycle(LifecycleOutcome::Observed) => {
+                got_observed = true;
+                break;
+            }
+            other => panic!("unexpected step after partial line: {other:?}"),
+        }
+    }
+    assert!(got_observed, "expected reassembled Lifecycle(Observed)");
+    assert!(reg.event_stream_synced());
+
+    server.join().expect("mock server thread finished");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn socket2_unterminated_partial_line_at_eof_triggers_overflow_revocation() {
+    let dir = unique_temp_dir("socket2-unterminated-eof");
+    let sock_path = dir.join(".socket2.sock");
+    let listener = UnixListener::bind(&sock_path).expect("bind mock socket2");
+
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept client");
+        stream
+            .write_all(b"windowlifecycle>>inst-eof,1,created,0x100,10,1")
+            .expect("write unterminated line");
+        stream.flush().expect("flush");
+        // Drop without trailing newline
+    });
+
+    let mut reg = LeaseRegistry::new("inst-eof");
+    let now = Instant::now();
+    let ident = make_identity("inst-eof", 0x100, 10, 1);
+    let _lease = reg
+        .mint_lease("milo", ident, [Capability::Observe], None, Duration::from_secs(60), now)
+        .unwrap();
+
+    let mut client = Socket2Client::connect(&sock_path).expect("connect Socket2Client");
+    assert_eq!(
+        client.next_step(&mut reg),
+        Socket2Step::Disconnected { revoked: 1 }
+    );
     assert!(!reg.event_stream_synced());
     assert_eq!(reg.active_lease_count(now), 0);
 
