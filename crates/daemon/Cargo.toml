@@ -9,6 +9,7 @@ agent-runtime-protocol.workspace = true
 libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+zbus.workspace = true
 
 [[bin]]
 name = "agent-runtime"
