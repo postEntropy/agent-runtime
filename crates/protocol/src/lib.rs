@@ -227,6 +227,8 @@ pub enum RefusalCode {
     GeometryChanged,
     EventStreamDesynced,
     BackendUnavailable,
+    #[serde(rename = "unsupported_xwayland")]
+    UnsupportedXWayland,
     InvalidRequest,
 }
 

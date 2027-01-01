@@ -207,7 +207,7 @@ fn classify_agent_error(err: &str) -> RefusalCode {
     if lower.contains("session locked") {
         RefusalCode::SessionLocked
     } else if lower.contains("unsupported_xwayland") || lower.contains("xwayland") {
-        RefusalCode::InvalidRequest
+        RefusalCode::UnsupportedXWayland
     } else {
         RefusalCode::BackendUnavailable
     }

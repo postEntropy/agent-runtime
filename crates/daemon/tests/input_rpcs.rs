@@ -259,7 +259,7 @@ fn propagates_xwayland_and_session_locked_errors_as_err_outcomes() {
             message,
             evidence,
         } => {
-            assert_eq!(code, RefusalCode::InvalidRequest);
+            assert_eq!(code, RefusalCode::UnsupportedXWayland);
             assert!(message.contains("unsupported_xwayland"), "got: {message}");
             let ev = evidence.expect("evidence included");
             assert_eq!(ev.dispatched.status, StageStatus::Failed);
