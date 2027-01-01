@@ -1,0 +1,439 @@
+//! Versioned NDJSON Unix-domain socket server for `agent-runtime`.
+
+use crate::hyprland::HyprlandStockClient;
+use crate::lease::LeaseRegistry;
+use agent_runtime_protocol::{
+    BackendStatus, RefusalCode, Request, RequestEnvelope, ResponseEnvelope, ResponseOutcome,
+    ResponseResult, RevocationReason, PROTOCOL_VERSION,
+};
+use std::fs;
+use std::io::{self, BufRead, BufReader, Write};
+use std::net::Shutdown;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::io::AsRawFd;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+/// Kernel-supplied peer identity from `SO_PEERCRED` on Linux Unix-domain sockets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerCredentials {
+    pub pid: u32,
+    pub uid: u32,
+    pub gid: u32,
+}
+
+#[cfg(target_os = "linux")]
+pub fn read_peer_credentials(stream: &UnixStream) -> io::Result<PeerCredentials> {
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if len as usize != std::mem::size_of::<libc::ucred>() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "unexpected SO_PEERCRED length: expected {}, got {len}",
+                std::mem::size_of::<libc::ucred>()
+            ),
+        ));
+    }
+    if cred.pid < 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unexpected negative peer pid: {}", cred.pid),
+        ));
+    }
+    Ok(PeerCredentials {
+        pid: cred.pid as u32,
+        uid: cred.uid,
+        gid: cred.gid,
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn read_peer_credentials(_stream: &UnixStream) -> io::Result<PeerCredentials> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "SO_PEERCRED peer authentication is only supported on Linux",
+    ))
+}
+
+#[cfg(target_os = "linux")]
+pub fn current_effective_uid() -> u32 {
+    unsafe { libc::geteuid() }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn current_effective_uid() -> u32 {
+    0
+}
+
+/// Verify that a connected peer's effective UID matches the daemon's UID.
+pub fn verify_peer_uid(creds: PeerCredentials, expected_uid: u32) -> Result<PeerCredentials, String> {
+    if creds.uid == expected_uid {
+        Ok(creds)
+    } else {
+        Err(format!(
+            "rejected peer pid={} uid={} gid={}: expected uid={expected_uid}",
+            creds.pid, creds.uid, creds.gid
+        ))
+    }
+}
+
+/// Removes the bound Unix socket file on drop for clean shutdown.
+struct SocketCleanupGuard {
+    path: PathBuf,
+}
+
+impl SocketCleanupGuard {
+    fn new(path: &Path) -> Self {
+        Self {
+            path: path.to_path_buf(),
+        }
+    }
+}
+
+impl Drop for SocketCleanupGuard {
+    fn drop(&mut self) {
+        if let Err(e) = fs::remove_file(&self.path)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            eprintln!("failed removing socket {}: {e}", self.path.display());
+        }
+    }
+}
+
+pub struct RuntimeState {
+    pub hyprland: HyprlandStockClient,
+    pub leases: LeaseRegistry,
+}
+
+impl RuntimeState {
+    pub fn from_env() -> Self {
+        let hyprland = HyprlandStockClient::from_env();
+        let leases = LeaseRegistry::new(hyprland.compositor_instance_id());
+        Self { hyprland, leases }
+    }
+
+    pub fn handle_line(&mut self, line: &str) -> ResponseEnvelope {
+        let env: RequestEnvelope = match serde_json::from_str(line) {
+            Ok(e) => e,
+            Err(e) => {
+                return ResponseEnvelope {
+                    version: PROTOCOL_VERSION,
+                    request_id: String::new(),
+                    outcome: ResponseOutcome::Err {
+                        code: RefusalCode::InvalidRequest,
+                        message: format!("invalid json request: {e}"),
+                        evidence: None,
+                    },
+                };
+            }
+        };
+
+        let request_id = env.request_id.clone();
+        if env.version != PROTOCOL_VERSION {
+            return ResponseEnvelope {
+                version: PROTOCOL_VERSION,
+                request_id,
+                outcome: ResponseOutcome::Err {
+                    code: RefusalCode::ProtocolMismatch,
+                    message: format!("expected version {PROTOCOL_VERSION}, got {}", env.version),
+                    evidence: None,
+                },
+            };
+        }
+
+        let outcome = match env.request {
+            Request::Status => {
+                let (plugin_state, plugin_version, abi_match, input_lanes) =
+                    self.hyprland.probe_cua_plugin();
+                let window_count = self.hyprland.list_windows().map(|w| w.len()).unwrap_or(0);
+                ResponseOutcome::Ok {
+                    result: ResponseResult::Status {
+                        status: BackendStatus {
+                            compositor_instance_id: self
+                                .hyprland
+                                .compositor_instance_id()
+                                .to_owned(),
+                            hyprland_socket_available: self.hyprland.is_available(),
+                            plugin_state,
+                            plugin_version,
+                            abi_match,
+                            input_lanes,
+                            session_locked: self.leases.session_locked(),
+                            event_stream_synced: self.leases.event_stream_synced(),
+                            active_leases: self.leases.active_lease_count(Instant::now()),
+                            revocations_total: self.leases.revocations_total(),
+                            window_count,
+                        },
+                    },
+                }
+            }
+            Request::ListWindows => match self.hyprland.list_windows() {
+                Ok(windows) => ResponseOutcome::Ok {
+                    result: ResponseResult::Windows { windows },
+                },
+                Err(e) => ResponseOutcome::Err {
+                    code: RefusalCode::BackendUnavailable,
+                    message: e,
+                    evidence: None,
+                },
+            },
+            Request::GetActiveWindow => match self.hyprland.active_window() {
+                Ok(window) => ResponseOutcome::Ok {
+                    result: ResponseResult::ActiveWindow { window },
+                },
+                Err(e) => ResponseOutcome::Err {
+                    code: RefusalCode::BackendUnavailable,
+                    message: e,
+                    evidence: None,
+                },
+            },
+            Request::RevokeLease { lease_id } => {
+                if self
+                    .leases
+                    .revoke_lease(&lease_id, RevocationReason::ExplicitWithdrawal)
+                {
+                    ResponseOutcome::Ok {
+                        result: ResponseResult::LeaseRevoked {
+                            lease_id,
+                            reason: RevocationReason::ExplicitWithdrawal,
+                        },
+                    }
+                } else {
+                    ResponseOutcome::Err {
+                        code: RefusalCode::LeaseNotFound,
+                        message: "lease not found or already revoked".to_owned(),
+                        evidence: None,
+                    }
+                }
+            }
+            Request::ValidateAction {
+                lease_id,
+                identity,
+                capability,
+                geometry,
+            } => match self.leases.validate_action(
+                &lease_id,
+                &identity,
+                capability,
+                geometry,
+                &request_id,
+                Instant::now(),
+            ) {
+                Ok(evidence) => ResponseOutcome::Ok {
+                    result: ResponseResult::ActionValidated { lease_id, evidence },
+                },
+                Err(refusal) => ResponseOutcome::Err {
+                    code: refusal.code,
+                    message: refusal.message,
+                    evidence: Some(refusal.evidence),
+                },
+            },
+        };
+
+        ResponseEnvelope {
+            version: PROTOCOL_VERSION,
+            request_id,
+            outcome,
+        }
+    }
+}
+
+/// Remove a stale socket file at `socket_path`, refusing to unlink non-sockets
+/// or sockets with a live listener.
+fn cleanup_stale_socket(socket_path: &Path) -> io::Result<()> {
+    let meta = match fs::symlink_metadata(socket_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+
+    if !meta.file_type().is_socket() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "refusing to remove non-socket path {}",
+                socket_path.display()
+            ),
+        ));
+    }
+
+    match UnixStream::connect(socket_path) {
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::AddrInUse,
+            format!(
+                "another agent-runtime instance is already listening on {}",
+                socket_path.display()
+            ),
+        )),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+            ) =>
+        {
+            fs::remove_file(socket_path)
+        }
+        Err(e) => Err(io::Error::new(
+            e.kind(),
+            format!(
+                "failed probing existing socket {}: {e}",
+                socket_path.display()
+            ),
+        )),
+    }
+}
+
+/// Clean up any stale socket, bind a Unix listener at `socket_path`, and restrict
+/// permissions to `0o600` (owner-only).
+pub fn bind_listener(socket_path: &Path) -> io::Result<UnixListener> {
+    cleanup_stale_socket(socket_path)?;
+    let listener = UnixListener::bind(socket_path)?;
+    if let Err(e) = fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600)) {
+        let _ = fs::remove_file(socket_path);
+        return Err(e);
+    }
+    Ok(listener)
+}
+
+/// Serve requests on `socket_path` until `shutdown` is set to `true`, removing
+/// the socket file on exit.
+pub fn serve_with_shutdown(
+    listener: UnixListener,
+    socket_path: &Path,
+    state: &mut RuntimeState,
+    shutdown: &AtomicBool,
+) -> io::Result<()> {
+    let _guard = SocketCleanupGuard::new(socket_path);
+    listener.set_nonblocking(true)?;
+
+    while !shutdown.load(Ordering::Acquire) {
+        match listener.accept() {
+            Ok((stream, _addr)) => {
+                if let Err(e) = stream.set_nonblocking(false) {
+                    eprintln!("failed setting accepted stream blocking: {e}");
+                    continue;
+                }
+                if let Err(e) = handle_connection(stream, state, shutdown) {
+                    eprintln!("connection closed with error: {e}");
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(ACCEPT_POLL_INTERVAL);
+            }
+            Err(e) => {
+                eprintln!("accept error: {e}");
+                if shutdown.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+pub fn serve(socket_path: &Path) -> io::Result<()> {
+    let listener = bind_listener(socket_path)?;
+    let mut state = RuntimeState::from_env();
+    let shutdown = AtomicBool::new(false);
+    serve_with_shutdown(listener, socket_path, &mut state, &shutdown)
+}
+
+pub fn handle_connection(
+    stream: UnixStream,
+    state: &mut RuntimeState,
+    shutdown: &AtomicBool,
+) -> Result<PeerCredentials, String> {
+    let creds = read_peer_credentials(&stream)
+        .map_err(|e| format!("failed reading SO_PEERCRED: {e}"))?;
+    let expected_uid = current_effective_uid();
+    if let Err(msg) = verify_peer_uid(creds, expected_uid) {
+        let _ = stream.shutdown(Shutdown::Both);
+        return Err(msg);
+    }
+
+    let _ = stream.set_read_timeout(Some(ACCEPT_POLL_INTERVAL));
+    let mut writer = stream
+        .try_clone()
+        .map_err(|e| format!("failed cloning client stream for peer pid={}: {e}", creds.pid))?;
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    loop {
+        if shutdown.load(Ordering::Acquire) {
+            break;
+        }
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::UnexpectedEof
+                ) =>
+            {
+                break;
+            }
+            Err(e) => {
+                return Err(format!("read error from peer pid={}: {e}", creds.pid));
+            }
+        }
+        if line.trim().is_empty() {
+            continue;
+        }
+        let resp = state.handle_line(&line);
+        let mut encoded = match serde_json::to_string(&resp) {
+            Ok(s) => s,
+            Err(e) => {
+                return Err(format!(
+                    "failed serializing response for peer pid={}: {e}",
+                    creds.pid
+                ));
+            }
+        };
+        encoded.push('\n');
+        if let Err(e) = writer.write_all(encoded.as_bytes()) {
+            if matches!(
+                e.kind(),
+                io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+            ) {
+                break;
+            }
+            return Err(format!("write error to peer pid={}: {e}", creds.pid));
+        }
+    }
+
+    Ok(creds)
+}

@@ -1,0 +1,10 @@
+[package]
+name = "agent-runtime-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+agent-runtime-daemon.workspace = true
+agent-runtime-protocol.workspace = true
+serde_json.workspace = true

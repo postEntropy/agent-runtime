@@ -1,0 +1,294 @@
+//! Versioned wire protocol, composite window identity, leases, and
+//! per-stage execution evidence types for `agent-runtime`.
+
+use serde::{Deserialize, Serialize};
+
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// Composite window identity (ADR 0003).
+///
+/// A bare `CWindowMetadata::m_stableID` resets on compositor restart and does
+/// not distinguish surface incarnations or unmap/remap cycles.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct WindowIdentity {
+    pub compositor_instance_id: String,
+    pub window_id: u64,
+    pub surface_id: u64,
+    pub mapping_generation: u64,
+}
+
+/// Separate, least-privilege capability scopes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Capability {
+    Observe,
+    Capture,
+    Input,
+    Foreground,
+}
+
+/// Independent status for each stage of the execution evidence model.
+///
+/// Never fabricate `Confirmed` for `processed` on raw Wayland input where no
+/// protocol-level application acknowledgement exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StageStatus {
+    Confirmed,
+    Unknown,
+    Failed,
+    Unsupported,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageRecord {
+    pub status: StageStatus,
+    pub provenance: String,
+}
+
+impl StageRecord {
+    pub fn confirmed(provenance: impl Into<String>) -> Self {
+        Self {
+            status: StageStatus::Confirmed,
+            provenance: provenance.into(),
+        }
+    }
+
+    pub fn unknown(provenance: impl Into<String>) -> Self {
+        Self {
+            status: StageStatus::Unknown,
+            provenance: provenance.into(),
+        }
+    }
+
+    pub fn failed(provenance: impl Into<String>) -> Self {
+        Self {
+            status: StageStatus::Failed,
+            provenance: provenance.into(),
+        }
+    }
+
+    pub fn unsupported(provenance: impl Into<String>) -> Self {
+        Self {
+            status: StageStatus::Unsupported,
+            provenance: provenance.into(),
+        }
+    }
+}
+
+/// Five-stage execution evidence recorded independently per action.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionEvidence {
+    pub accepted: StageRecord,
+    pub dispatched: StageRecord,
+    pub delivered: StageRecord,
+    pub processed: StageRecord,
+    pub verified: StageRecord,
+}
+
+impl ExecutionEvidence {
+    /// Whether retrying this action automatically is forbidden.
+    pub fn must_not_auto_retry(&self) -> bool {
+        matches!(
+            self.dispatched.status,
+            StageStatus::Confirmed | StageStatus::Unknown
+        ) && matches!(
+            self.verified.status,
+            StageStatus::Unknown | StageStatus::Failed | StageStatus::Unsupported
+        )
+    }
+
+    pub fn refused_before_dispatch(reason: impl Into<String>) -> Self {
+        let r = reason.into();
+        Self {
+            accepted: StageRecord::failed(r.clone()),
+            dispatched: StageRecord::failed("not_dispatched"),
+            delivered: StageRecord::failed("not_dispatched"),
+            processed: StageRecord::unsupported("not_dispatched"),
+            verified: StageRecord::failed(r),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowSummary {
+    pub identity: WindowIdentity,
+    pub pid: i64,
+    pub class: String,
+    pub title: String,
+    pub workspace_name: String,
+    pub workspace_id: i64,
+    pub mapped: bool,
+    pub visible: bool,
+    pub hidden: bool,
+    pub xwayland: bool,
+    pub at: [i32; 2],
+    pub size: [i32; 2],
+    pub focus_history_id: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RevocationReason {
+    WindowDestroyed,
+    UnmappedOrRemapped,
+    CompositorRestart,
+    EventOverflow,
+    SessionLocked,
+    HumanPreemption,
+    DaemonDisconnect,
+    ExplicitWithdrawal,
+    Expired,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RefusalCode {
+    ProtocolMismatch,
+    DuplicateRequestId,
+    LeaseNotFound,
+    LeaseRevoked,
+    LeaseExpired,
+    IdentityMismatch,
+    CompositorRestarted,
+    SessionLocked,
+    InsufficientCapability,
+    PopupInheritanceDenied,
+    CrossClientDenied,
+    GeometryChanged,
+    EventStreamDesynced,
+    BackendUnavailable,
+    InvalidRequest,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HyprlandPluginState {
+    NotInstalled,
+    InstalledNotLoaded,
+    LoadedDiscoveryOnly,
+    LoadedInputCandidate,
+    LoadedAbiMismatch,
+    LoadedUnsupportedProtocol,
+    LoadedTransportStopped,
+    LoadedDisabled,
+    Unverified,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackendStatus {
+    pub compositor_instance_id: String,
+    pub hyprland_socket_available: bool,
+    pub plugin_state: HyprlandPluginState,
+    pub plugin_version: Option<String>,
+    pub abi_match: Option<bool>,
+    pub input_lanes: usize,
+    pub session_locked: bool,
+    pub event_stream_synced: bool,
+    pub active_leases: usize,
+    pub revocations_total: u64,
+    pub window_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RequestEnvelope {
+    pub version: u32,
+    pub request_id: String,
+    #[serde(flatten)]
+    pub request: Request,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum Request {
+    Status,
+    ListWindows,
+    GetActiveWindow,
+    RevokeLease { lease_id: String },
+    ValidateAction {
+        lease_id: String,
+        identity: WindowIdentity,
+        capability: Capability,
+        geometry: Option<[i32; 4]>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResponseEnvelope {
+    pub version: u32,
+    pub request_id: String,
+    #[serde(flatten)]
+    pub outcome: ResponseOutcome,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "ok")]
+pub enum ResponseOutcome {
+    #[serde(rename = "true")]
+    Ok { result: ResponseResult },
+    #[serde(rename = "false")]
+    Err {
+        code: RefusalCode,
+        message: String,
+        evidence: Option<ExecutionEvidence>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ResponseResult {
+    Status { status: BackendStatus },
+    Windows { windows: Vec<WindowSummary> },
+    ActiveWindow { window: Option<WindowSummary> },
+    LeaseRevoked { lease_id: String, reason: RevocationReason },
+    ActionValidated { lease_id: String, evidence: ExecutionEvidence },
+}
+
+/// Classify `hyprctl -j cua:status` JSON into a structured plugin state.
+pub fn parse_cua_status_json(raw: &str) -> (HyprlandPluginState, Option<String>, Option<bool>, usize) {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return (HyprlandPluginState::Unverified, None, None, 0);
+    };
+    let version = val
+        .get("plugin_version")
+        .and_then(|v| v.as_str())
+        .map(ToOwned::to_owned);
+    let abi_match = val
+        .get("abi")
+        .and_then(|v| v.get("match"))
+        .and_then(|v| v.as_bool());
+    let state_str = val.get("state").and_then(|v| v.as_str()).unwrap_or("");
+    let configured = val
+        .get("configured")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let transport_ready = val
+        .get("transport")
+        .and_then(|v| v.get("ready"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let lanes = val
+        .get("input")
+        .and_then(|v| v.get("lanes"))
+        .and_then(|v| v.as_array())
+        .map(|a| a.len())
+        .unwrap_or(0);
+
+    let state = if abi_match == Some(false) {
+        HyprlandPluginState::LoadedAbiMismatch
+    } else if !configured {
+        HyprlandPluginState::LoadedDisabled
+    } else if !transport_ready {
+        HyprlandPluginState::LoadedTransportStopped
+    } else if state_str == "input_v3_candidate" || lanes > 0 {
+        HyprlandPluginState::LoadedInputCandidate
+    } else if state_str.contains("protocol") {
+        HyprlandPluginState::LoadedUnsupportedProtocol
+    } else if state_str.contains("discovery") {
+        HyprlandPluginState::LoadedDiscoveryOnly
+    } else {
+        HyprlandPluginState::Unverified
+    };
+
+    (state, version, abi_match, lanes)
+}
