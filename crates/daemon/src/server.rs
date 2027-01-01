@@ -210,7 +210,7 @@ fn classify_agent_error(err: &AgentError) -> (RefusalCode, ExecutionEvidence) {
         ),
         AgentError::CompositorRefusal(msg) => {
             let lower = msg.to_ascii_lowercase();
-            let code = if lower.contains("session locked") {
+            let code = if lower.contains("session locked") || lower.contains("session_locked") {
                 RefusalCode::SessionLocked
             } else if lower.contains("unsupported_xwayland") || lower.contains("xwayland") {
                 RefusalCode::UnsupportedXWayland
